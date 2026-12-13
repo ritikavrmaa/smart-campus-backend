@@ -1217,6 +1217,23 @@ app.get("/api/attendance/count/:sessionId", async (req, res) => {
 });
 
 // -------------------------
+// AI Service Warmup Endpoint
+// -------------------------
+app.get("/api/ai/warmup", async (req, res) => {
+  const aiBase = (process.env.AI_SERVICE_URL || "https://smart-campus-ai-pz3m.onrender.com").replace(/\/$/, "");
+  try {
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), 15000);
+    const r = await fetch(`${aiBase}/`, { signal: controller.signal });
+    clearTimeout(tid);
+    const text = await r.text();
+    res.json({ ok: r.ok, status: r.status, aiUrl: aiBase, body: text.slice(0, 200) });
+  } catch (err) {
+    res.json({ ok: false, aiUrl: aiBase, message: err.message });
+  }
+});
+
+// -------------------------
 // AI Headcount Bridge Endpoint (Converts Base64 to Multipart for YOLO)
 // -------------------------
 app.post("/api/ai/count-people", async (req, res) => {
@@ -1236,9 +1253,6 @@ app.post("/api/ai/count-people", async (req, res) => {
     }
 
     const buffer = Buffer.from(rawB64, "base64");
-    const blob = new Blob([buffer], { type: "image/jpeg" });
-    const formData = new FormData();
-    formData.append("image", blob, "classroom.jpg");
 
     const candidateUrls = [
       process.env.AI_SERVICE_URL,
@@ -1255,36 +1269,44 @@ app.post("/api/ai/count-people", async (req, res) => {
         console.log(`Forwarding headcount request to AI service: ${targetUrl}`);
 
         const isLocal = baseUrl.includes("localhost") || baseUrl.includes("127.0.0.1");
-        const timeoutMs = isLocal ? 3000 : 60000;
+        const timeoutMs = isLocal ? 3000 : 90000;
 
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        // 1. Try Multipart FormData first (smaller binary payload, compatible with all AI service versions)
+        let aiRes = null;
+        try {
+          const blob = new Blob([buffer], { type: "image/jpeg" });
+          const formData = new FormData();
+          formData.append("image", blob, "classroom.jpg");
 
-        // Try JSON Base64 first
-        let aiRes = await fetch(targetUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image_base64: rawB64 }),
-          signal: controller.signal,
-        }).catch((err) => {
-          console.warn(`JSON attempt to ${targetUrl} failed:`, err.message);
-          return null;
-        });
-
-        // Fallback to FormData if needed
-        if (!aiRes || !aiRes.ok) {
-          try {
-            aiRes = await fetch(targetUrl, {
-              method: "POST",
-              body: formData,
-              signal: controller.signal,
-            });
-          } catch (fdErr) {
-            console.warn(`FormData attempt to ${targetUrl} failed:`, fdErr.message);
-          }
+          const fdController = new AbortController();
+          const fdTimeoutId = setTimeout(() => fdController.abort(), timeoutMs);
+          aiRes = await fetch(targetUrl, {
+            method: "POST",
+            body: formData,
+            signal: fdController.signal,
+          });
+          clearTimeout(fdTimeoutId);
+        } catch (fdErr) {
+          console.warn(`FormData attempt to ${targetUrl} failed:`, fdErr.message);
+          aiRes = null;
         }
 
-        clearTimeout(timeoutId);
+        // 2. Fallback to JSON Base64 if FormData failed or was rejected
+        if (!aiRes || !aiRes.ok) {
+          try {
+            const jsonController = new AbortController();
+            const jsonTimeoutId = setTimeout(() => jsonController.abort(), timeoutMs);
+            aiRes = await fetch(targetUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ image_base64: rawB64 }),
+              signal: jsonController.signal,
+            });
+            clearTimeout(jsonTimeoutId);
+          } catch (jsonErr) {
+            console.warn(`JSON attempt to ${targetUrl} failed:`, jsonErr.message);
+          }
+        }
 
         if (!aiRes) continue;
 
