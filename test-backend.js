@@ -83,60 +83,41 @@ async function test() {
     sess.body.session?.sessionCode
   );
 
-  console.log("\n--- 3. GPS Geofencing Tests ---");
-  // Outside campus test (Bangalore South, far from campus)
-  const outsideGPS = await req("POST", "/api/attendance/code", {
+  console.log("\n--- 3. Location-Independent Attendance Tests ---");
+  // Without GPS coordinates at all -> must succeed (200)
+  const noGpsCode = await req("POST", "/api/attendance/code", {
     studentId: "1CD23IC001",
     studentName: "Student 1",
     sessionCode: testCode,
-    latitude: 12.91,
-    longitude: 77.5,
-    accuracy: 10,
   });
   console.log(
-    "Outside campus rejected (403):",
-    outsideGPS.status === 403,
-    outsideGPS.body.message
+    "No-GPS code attendance accepted (200):",
+    noGpsCode.status === 200,
+    noGpsCode.body.message
   );
 
-  // Poor accuracy test
-  const poorAcc = await req("POST", "/api/attendance/code", {
-    studentId: "1CD23IC001",
-    studentName: "Student 1",
+  // Far-away location QR attendance -> must also succeed (200)
+  const farQr = await req("POST", "/api/attendance/mark", {
+    studentId: "1CD23IC002",
+    studentName: "Student 2",
+    sessionId: testSessionId,
     sessionCode: testCode,
-    latitude: 13.0108,
-    longitude: 77.7012,
-    accuracy: 350,
+    subject: "Operating Systems",
+    latitude: 51.5074,
+    longitude: -0.1278,
+    accuracy: 500,
   });
   console.log(
-    "Poor accuracy rejected (403):",
-    poorAcc.status === 403,
-    poorAcc.body.message
+    "Any-location QR attendance accepted (200):",
+    farQr.status === 200,
+    farQr.body.message
   );
 
-  // Inside campus test
-  const insideGPS = await req("POST", "/api/attendance/code", {
-    studentId: "1CD23IC001",
-    studentName: "Student 1",
-    sessionCode: testCode,
-    latitude: 13.0108,
-    longitude: 77.7012,
-    accuracy: 15,
-  });
-  console.log(
-    "Inside campus accepted:",
-    insideGPS.status === 200,
-    insideGPS.body.message
-  );
-
-  // Duplicate test
+  // Duplicate test (still prevented!)
   const dupGPS = await req("POST", "/api/attendance/code", {
     studentId: "1CD23IC001",
     studentName: "Student 1",
     sessionCode: testCode,
-    latitude: 13.0108,
-    longitude: 77.7012,
-    accuracy: 15,
   });
   console.log(
     "Duplicate rejected:",

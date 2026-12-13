@@ -368,83 +368,6 @@ async function seedDefaultData() {
 }
 
 // -------------------------
-// Helper: GPS Geofencing (Haversine Formula)
-// -------------------------
-function getDistanceFromLatLonInMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371e3; // Earth radius in metres
-  const phi1 = (lat1 * Math.PI) / 180;
-  const phi2 = (lat2 * Math.PI) / 180;
-  const deltaPhi = ((lat2 - lat1) * Math.PI) / 180;
-  const deltaLambda = ((lon2 - lon1) * Math.PI) / 180;
-
-  const a =
-    Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
-    Math.cos(phi1) *
-      Math.cos(phi2) *
-      Math.sin(deltaLambda / 2) *
-      Math.sin(deltaLambda / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-
-  return R * c;
-}
-
-function verifyCampusLocation(latitude, longitude, accuracy) {
-  const campusLat = cachedCampusConfig.latitude || parseFloat(process.env.CAMPUS_LATITUDE || "13.0108");
-  const campusLon = cachedCampusConfig.longitude || parseFloat(process.env.CAMPUS_LONGITUDE || "77.7012");
-  const campusRadius = cachedCampusConfig.radiusMeters || parseFloat(process.env.CAMPUS_RADIUS_METERS || "150");
-  const maxAccuracy = cachedCampusConfig.maxAccuracyMeters || parseFloat(process.env.CAMPUS_MAX_ACCURACY || "100");
-
-  if (!isNaN(campusLat) && !isNaN(campusLon)) {
-    if (
-      latitude === undefined ||
-      longitude === undefined ||
-      latitude === null ||
-      longitude === null ||
-      isNaN(latitude) ||
-      isNaN(longitude)
-    ) {
-      return {
-        allowed: false,
-        message: "Location permission and GPS coordinates are required to mark attendance.",
-      };
-    }
-
-    const numLat = parseFloat(latitude);
-    const numLon = parseFloat(longitude);
-    const numAcc = accuracy !== undefined && accuracy !== null ? parseFloat(accuracy) : null;
-
-    if (numAcc !== null && !isNaN(numAcc) && numAcc > maxAccuracy) {
-      return {
-        allowed: false,
-        message: `GPS accuracy is too low (${Math.round(numAcc)}m). Please wait for better signal and try again.`,
-      };
-    }
-
-    const distance = getDistanceFromLatLonInMeters(
-      numLat,
-      numLon,
-      campusLat,
-      campusLon
-    );
-
-    if (distance > campusRadius) {
-      return {
-        allowed: false,
-        distance: Math.round(distance),
-        message: "Attendance can only be marked from inside the campus.",
-      };
-    }
-
-    return {
-      allowed: true,
-      distance: Math.round(distance),
-    };
-  }
-
-  return { allowed: true, distance: 0 };
-}
-
-// -------------------------
 // Helper: 75% Attendance Mathematical Calculation & Eligibility Buffer
 // -------------------------
 function calculateAttendanceStats(held, attended, threshold = 75) {
@@ -1005,17 +928,7 @@ app.post("/api/attendance/code", async (req, res) => {
       });
     }
 
-    // 1. GPS Verification
-    const locCheck = verifyCampusLocation(latitude, longitude, accuracy);
-    if (!locCheck.allowed) {
-      return res.status(403).json({
-        message: locCheck.message,
-        locationVerified: false,
-        distance: locCheck.distance,
-      });
-    }
-
-    // 2. Validate Session (Existence, Active, Expiry)
+    // 1. Validate Session (Existence, Active, Expiry) — available from anywhere
     const session = await AttendanceSession.findOne({
       sessionCode: sessionCode.trim(),
     });
@@ -1026,7 +939,7 @@ app.post("/api/attendance/code", async (req, res) => {
       });
     }
 
-    // 3. Duplicate Check
+    // 2. Duplicate Check
     const duplicate = await Attendance.findOne({
       studentId: studentId.trim(),
       sessionId: session.sessionId,
@@ -1043,7 +956,7 @@ app.post("/api/attendance/code", async (req, res) => {
     const studentDept = userDoc?.department || session.department || "CSE (IoT)";
     const studentSem = userDoc?.semester || session.semester || 5;
 
-    // 4. Create Record
+    // 3. Create Record
     const record = await Attendance.create({
       studentId: studentId.trim(),
       studentName: studentName || userDoc?.name || "Student",
@@ -1054,11 +967,11 @@ app.post("/api/attendance/code", async (req, res) => {
       sessionCode: session.sessionCode,
       attendanceMethod: "Session Code",
       status: "Present",
-      latitude: latitude !== undefined ? Number(latitude) : null,
-      longitude: longitude !== undefined ? Number(longitude) : null,
-      accuracy: accuracy !== undefined ? Number(accuracy) : null,
-      distanceFromCampus: locCheck.distance || 0,
-      locationVerified: true,
+      latitude: latitude !== undefined && latitude !== null ? Number(latitude) : null,
+      longitude: longitude !== undefined && longitude !== null ? Number(longitude) : null,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
+      distanceFromCampus: 0,
+      locationVerified: false,
     });
 
     const headCount = await Attendance.countDocuments({
@@ -1075,7 +988,6 @@ app.post("/api/attendance/code", async (req, res) => {
       subject: session.subject,
       headCount,
       record,
-      locationVerified: true,
     });
   } catch (error) {
     if (error.code === 11000) {
@@ -1089,7 +1001,7 @@ app.post("/api/attendance/code", async (req, res) => {
 });
 
 // -------------------------
-// Student marks using QR (with GPS Geofencing)
+// Student marks using QR (Any location)
 // -------------------------
 app.post("/api/attendance/mark", async (req, res) => {
   try {
@@ -1110,17 +1022,7 @@ app.post("/api/attendance/mark", async (req, res) => {
       });
     }
 
-    // 1. GPS Verification
-    const locCheck = verifyCampusLocation(latitude, longitude, accuracy);
-    if (!locCheck.allowed) {
-      return res.status(403).json({
-        message: locCheck.message,
-        locationVerified: false,
-        distance: locCheck.distance,
-      });
-    }
-
-    // 2. Validate Session (Existence, Active, Expiry, Subject/Code Match)
+    // 1. Validate Session (Existence, Active, Expiry, Subject/Code Match) — available from anywhere
     const session = await AttendanceSession.findOne({
       sessionId: sessionId.trim(),
     });
@@ -1134,7 +1036,7 @@ app.post("/api/attendance/mark", async (req, res) => {
       });
     }
 
-    // 3. Duplicate Check
+    // 2. Duplicate Check
     const duplicate = await Attendance.findOne({
       studentId: studentId.trim(),
       sessionId: sessionId.trim(),
@@ -1150,7 +1052,7 @@ app.post("/api/attendance/mark", async (req, res) => {
     const studentDept = userDoc?.department || session.department || "CSE (IoT)";
     const studentSem = userDoc?.semester || session.semester || 5;
 
-    // 4. Create Record
+    // 3. Create Record
     const record = await Attendance.create({
       studentId: studentId.trim(),
       studentName: studentName || userDoc?.name || "Student",
@@ -1161,11 +1063,11 @@ app.post("/api/attendance/mark", async (req, res) => {
       sessionCode: session.sessionCode,
       attendanceMethod: "QR",
       status: "Present",
-      latitude: latitude !== undefined ? Number(latitude) : null,
-      longitude: longitude !== undefined ? Number(longitude) : null,
-      accuracy: accuracy !== undefined ? Number(accuracy) : null,
-      distanceFromCampus: locCheck.distance || 0,
-      locationVerified: true,
+      latitude: latitude !== undefined && latitude !== null ? Number(latitude) : null,
+      longitude: longitude !== undefined && longitude !== null ? Number(longitude) : null,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
+      distanceFromCampus: 0,
+      locationVerified: false,
     });
 
     const headCount = await Attendance.countDocuments({
@@ -1181,7 +1083,6 @@ app.post("/api/attendance/mark", async (req, res) => {
       message: "Attendance marked successfully",
       headCount,
       record,
-      locationVerified: true,
     });
   } catch (error) {
     if (error.code === 11000) {
