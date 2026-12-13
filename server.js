@@ -534,12 +534,12 @@ app.get("/", (req, res) => {
     message: "Smart Campus Backend is running",
     status: "online",
     campusGeofence: {
-      latitude: parseFloat(process.env.CAMPUS_LATITUDE),
-      longitude: parseFloat(process.env.CAMPUS_LONGITUDE),
-      radiusMeters: parseFloat(process.env.CAMPUS_RADIUS_METERS || "150"),
-      maxAccuracyMeters: parseFloat(process.env.CAMPUS_MAX_ACCURACY || "100"),
+      latitude: cachedCampusConfig.latitude,
+      longitude: cachedCampusConfig.longitude,
+      radiusMeters: cachedCampusConfig.radiusMeters,
+      maxAccuracyMeters: cachedCampusConfig.maxAccuracyMeters,
     },
-    attendanceThreshold: parseFloat(process.env.ATTENDANCE_THRESHOLD || "75"),
+    attendanceThreshold: cachedCampusConfig.attendanceThreshold,
   });
 });
 
@@ -887,6 +887,7 @@ app.post("/api/session/create", async (req, res) => {
       semester,
       facultyId,
       facultyName,
+      durationMinutes,
     } = req.body;
 
     if (!subject || !sessionId || !sessionCode) {
@@ -902,6 +903,9 @@ app.post("/api/session/create", async (req, res) => {
       });
     }
 
+    const mins = Math.min(Math.max(Number(durationMinutes) || 15, 1), 180);
+    const expiresAt = new Date(Date.now() + mins * 60 * 1000);
+
     const session = await AttendanceSession.create({
       subject: subject.trim(),
       sessionId: sessionId.trim(),
@@ -911,10 +915,13 @@ app.post("/api/session/create", async (req, res) => {
       facultyId: facultyId || "",
       facultyName: facultyName || "",
       active: true,
+      expiresAt,
     });
 
     res.json({
       message: "Attendance session created",
+      expiresAt,
+      durationMinutes: mins,
       session,
     });
   } catch (error) {
@@ -948,6 +955,36 @@ app.post("/api/session/close", async (req, res) => {
   }
 });
 
+// Helper to verify session exists, is active, and is not expired
+async function validateAttendanceSession(session, extraChecks = {}) {
+  if (!session) {
+    return { valid: false, status: 404, message: "Invalid session code or session ID" };
+  }
+  if (
+    extraChecks.subject &&
+    session.subject.trim().toLowerCase() !== String(extraChecks.subject).trim().toLowerCase()
+  ) {
+    return { valid: false, status: 400, message: "QR session subject mismatch" };
+  }
+  if (
+    extraChecks.sessionCode &&
+    session.sessionCode.trim() !== String(extraChecks.sessionCode).trim()
+  ) {
+    return { valid: false, status: 400, message: "QR session code mismatch" };
+  }
+  if (session.expiresAt && new Date() > new Date(session.expiresAt)) {
+    if (session.active) {
+      session.active = false;
+      await session.save();
+    }
+    return { valid: false, status: 410, message: "This attendance session has expired" };
+  }
+  if (!session.active) {
+    return { valid: false, status: 410, message: "This attendance session has been closed" };
+  }
+  return { valid: true };
+}
+
 // -------------------------
 // Student marks using code (with GPS Geofencing)
 // -------------------------
@@ -978,15 +1015,14 @@ app.post("/api/attendance/code", async (req, res) => {
       });
     }
 
-    // 2. Validate Session
+    // 2. Validate Session (Existence, Active, Expiry)
     const session = await AttendanceSession.findOne({
       sessionCode: sessionCode.trim(),
-      active: true,
     });
-
-    if (!session) {
-      return res.status(404).json({
-        message: "Invalid or inactive session code",
+    const sessionCheck = await validateAttendanceSession(session);
+    if (!sessionCheck.valid) {
+      return res.status(sessionCheck.status).json({
+        message: sessionCheck.message,
       });
     }
 
@@ -1061,6 +1097,7 @@ app.post("/api/attendance/mark", async (req, res) => {
       studentId,
       studentName,
       sessionId,
+      sessionCode,
       subject,
       latitude,
       longitude,
@@ -1083,15 +1120,17 @@ app.post("/api/attendance/mark", async (req, res) => {
       });
     }
 
-    // 2. Validate Session
+    // 2. Validate Session (Existence, Active, Expiry, Subject/Code Match)
     const session = await AttendanceSession.findOne({
       sessionId: sessionId.trim(),
-      active: true,
     });
-
-    if (!session) {
-      return res.status(404).json({
-        message: "Invalid or inactive attendance session",
+    const sessionCheck = await validateAttendanceSession(session, {
+      subject,
+      sessionCode,
+    });
+    if (!sessionCheck.valid) {
+      return res.status(sessionCheck.status).json({
+        message: sessionCheck.message,
       });
     }
 
@@ -2254,8 +2293,17 @@ app.post("/api/auth/login", async (req, res) => {
 // -------------------------
 app.post("/api/auth/register", async (req, res) => {
   try {
-    const { name, email, password, role, studentId, department, semester } =
-      req.body;
+    const {
+      name,
+      email,
+      password,
+      role,
+      studentId,
+      department,
+      semester,
+      rollNumber,
+      assignedSubjects,
+    } = req.body;
 
     if (!name || !email || !password || !role) {
       return res.status(400).json({
@@ -2281,8 +2329,10 @@ app.post("/api/auth/register", async (req, res) => {
       password: hashedPassword,
       role,
       studentId: studentId ? studentId.trim() : "",
+      rollNumber: rollNumber ? String(rollNumber).trim() : studentId ? studentId.trim() : "",
       department: department || "CSE (IoT)",
       semester: semester ? Number(semester) : 5,
+      assignedSubjects: Array.isArray(assignedSubjects) ? assignedSubjects : [],
     });
 
     res.json({
@@ -2295,6 +2345,7 @@ app.post("/api/auth/register", async (req, res) => {
         studentId: user.studentId,
         department: user.department,
         semester: user.semester,
+        assignedSubjects: user.assignedSubjects,
       },
     });
   } catch (error) {

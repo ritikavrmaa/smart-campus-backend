@@ -73,6 +73,16 @@ const attendanceSessionSchema = new mongoose.Schema({
     default: Date.now,
   },
 
+  expiresAt: {
+    type: Date,
+    default: null,
+  },
+
+  closedAt: {
+    type: Date,
+    default: null,
+  },
+
   completedAt: {
     type: Date,
     default: null,
