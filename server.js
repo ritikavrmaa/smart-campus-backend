@@ -692,6 +692,22 @@ app.get("/api/faculty/my-subjects", async (req, res) => {
   }
 });
 
+// Recent attendance sessions with AI headcount audit status for Faculty Dashboard
+app.get("/api/faculty/recent-sessions", async (req, res) => {
+  try {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 20);
+    const sessions = await AttendanceSession.find({})
+      .sort({ createdAt: -1 })
+      .limit(limit);
+    res.json({
+      success: true,
+      sessions,
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Unable to fetch recent sessions", error: err.message });
+  }
+});
+
 // -------------------------
 // ADMIN USER MANAGEMENT & ANALYTICS
 // -------------------------
@@ -1163,36 +1179,65 @@ app.get("/api/ai/warmup", async (req, res) => {
   const aiBase = (process.env.AI_SERVICE_URL || "https://smart-campus-ai-pz3m.onrender.com").replace(/\/$/, "");
   try {
     const controller = new AbortController();
-    const tid = setTimeout(() => controller.abort(), 15000);
-    const r = await fetch(`${aiBase}/`, { signal: controller.signal });
+    const tid = setTimeout(() => controller.abort(), 45000);
+    const r = await fetch(`${aiBase}/`, {
+      signal: controller.signal,
+      headers: { "User-Agent": "SmartCampus-Backend/1.0" },
+    });
     clearTimeout(tid);
     const text = await r.text();
-    res.json({ ok: r.ok, status: r.status, aiUrl: aiBase, body: text.slice(0, 200) });
+    const isHtml = /<!doctype|<html/i.test(text);
+    res.json({
+      ok: r.ok && !isHtml,
+      status: r.status,
+      aiUrl: aiBase,
+      body: isHtml ? "Warming up container..." : text.slice(0, 200),
+    });
   } catch (err) {
     res.json({ ok: false, aiUrl: aiBase, message: err.message });
   }
 });
+
+function sanitizeAiMessage(status, rawText) {
+  const text = String(rawText || "");
+  if (/<!doctype|<html|just a moment/i.test(text)) {
+    return `AI service is busy or waking up on host (HTTP ${status}). Please wait a few seconds and tap Run AI Headcount again.`;
+  }
+  return text.slice(0, 240) || `AI error HTTP ${status}`;
+}
+
+function isTransientAiFailure(status, text) {
+  if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+  if (/<!doctype|<html|just a moment/i.test(String(text || ""))) return true;
+  return false;
+}
 
 // -------------------------
 // AI Headcount Bridge Endpoint (Converts Base64 to Multipart for YOLO)
 // -------------------------
 app.post("/api/ai/count-people", async (req, res) => {
   try {
-    const { image_base64, image } = req.body;
+    const { image_base64, image } = req.body || {};
     let rawB64 = image_base64 || image;
 
-    if (!rawB64) {
+    if (!rawB64 || typeof rawB64 !== "string") {
       return res.status(400).json({
         success: false,
         message: "No image received. Please provide image_base64 in request body.",
       });
     }
 
-    if (typeof rawB64 === "string" && rawB64.includes(",")) {
+    if (rawB64.includes(",")) {
       rawB64 = rawB64.split(",")[1];
     }
 
     const buffer = Buffer.from(rawB64, "base64");
+    if (!buffer || buffer.length < 100) {
+      return res.status(400).json({
+        success: false,
+        message: "Captured image appears empty or corrupted. Please retake photo.",
+      });
+    }
 
     const candidateUrls = [
       process.env.AI_SERVICE_URL,
@@ -1203,81 +1248,118 @@ app.post("/api/ai/count-people", async (req, res) => {
     const aiUrls = Array.from(new Set(candidateUrls));
 
     let lastError = null;
+    let lastStatus = 500;
     for (const baseUrl of aiUrls) {
-      try {
-        const targetUrl = `${baseUrl.replace(/\/$/, "")}/count-people`;
-        console.log(`Forwarding headcount request to AI service: ${targetUrl}`);
+      const cleanBase = baseUrl.replace(/\/$/, "");
+      const targetUrl = `${cleanBase}/count-people`;
+      const isLocal = cleanBase.includes("localhost") || cleanBase.includes("127.0.0.1");
+      const timeoutMs = isLocal ? 4000 : 90000;
+      const maxAttempts = isLocal ? 1 : 2;
 
-        const isLocal = baseUrl.includes("localhost") || baseUrl.includes("127.0.0.1");
-        const timeoutMs = isLocal ? 3000 : 90000;
-
-        // 1. Try Multipart FormData first (smaller binary payload, compatible with all AI service versions)
-        let aiRes = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          const blob = new Blob([buffer], { type: "image/jpeg" });
-          const formData = new FormData();
-          formData.append("image", blob, "classroom.jpg");
+          console.log(`Forwarding headcount request (attempt ${attempt}) to AI service: ${targetUrl} (${buffer.length} bytes)`);
 
-          const fdController = new AbortController();
-          const fdTimeoutId = setTimeout(() => fdController.abort(), timeoutMs);
-          aiRes = await fetch(targetUrl, {
-            method: "POST",
-            body: formData,
-            signal: fdController.signal,
-          });
-          clearTimeout(fdTimeoutId);
-        } catch (fdErr) {
-          console.warn(`FormData attempt to ${targetUrl} failed:`, fdErr.message);
-          aiRes = null;
-        }
+          let aiRes = null;
+          let aiText = "";
 
-        // 2. Fallback to JSON Base64 if FormData failed or was rejected
-        if (!aiRes || !aiRes.ok) {
+          // 1. Send Multipart FormData (binary JPEG, works with all AI service versions)
           try {
-            const jsonController = new AbortController();
-            const jsonTimeoutId = setTimeout(() => jsonController.abort(), timeoutMs);
+            const blob = new Blob([buffer], { type: "image/jpeg" });
+            const formData = new FormData();
+            formData.append("image", blob, "classroom.jpg");
+
+            const fdController = new AbortController();
+            const fdTimeoutId = setTimeout(() => fdController.abort(), timeoutMs);
             aiRes = await fetch(targetUrl, {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ image_base64: rawB64 }),
-              signal: jsonController.signal,
+              headers: {
+                "User-Agent": "SmartCampus-Backend/1.0",
+                "Accept": "application/json",
+              },
+              body: formData,
+              signal: fdController.signal,
             });
-            clearTimeout(jsonTimeoutId);
-          } catch (jsonErr) {
-            console.warn(`JSON attempt to ${targetUrl} failed:`, jsonErr.message);
+            clearTimeout(fdTimeoutId);
+            aiText = await aiRes.text();
+          } catch (fdErr) {
+            console.warn(`FormData attempt ${attempt} to ${targetUrl} failed:`, fdErr.message);
+            lastError = fdErr;
+            lastStatus = 504;
+            aiRes = null;
           }
-        }
 
-        if (!aiRes) continue;
+          // 2. Retry once on transient cold-start / proxy challenge (do NOT overwrite with Base64 400)
+          if ((!aiRes || isTransientAiFailure(aiRes.status, aiText)) && attempt < maxAttempts) {
+            console.log(`Transient AI response (${aiRes?.status || "network"}), warming and retrying ${cleanBase}...`);
+            await fetch(`${cleanBase}/`, { headers: { "User-Agent": "SmartCampus-Backend/1.0" } }).catch(() => {});
+            await new Promise((r) => setTimeout(r, 3000));
+            continue;
+          }
 
-        const aiText = await aiRes.text();
-        let aiJson;
-        try {
-          aiJson = JSON.parse(aiText);
-        } catch {
-          aiJson = { message: aiText };
-        }
+          // 3. Only try JSON Base64 fallback if FormData returned explicit 400/415 (never on 502/503/timeout)
+          if (aiRes && (aiRes.status === 400 || aiRes.status === 415)) {
+            try {
+              const jsonController = new AbortController();
+              const jsonTimeoutId = setTimeout(() => jsonController.abort(), timeoutMs);
+              const jsonRes = await fetch(targetUrl, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "User-Agent": "SmartCampus-Backend/1.0",
+                  "Accept": "application/json",
+                },
+                body: JSON.stringify({ image_base64: rawB64 }),
+                signal: jsonController.signal,
+              });
+              clearTimeout(jsonTimeoutId);
+              const jsonText = await jsonRes.text();
+              if (jsonRes.ok) {
+                aiRes = jsonRes;
+                aiText = jsonText;
+              }
+            } catch (jsonErr) {
+              console.warn(`JSON fallback to ${targetUrl} failed:`, jsonErr.message);
+            }
+          }
 
-        if (aiRes.ok && aiJson && aiJson.success !== false) {
-          return res.json({
-            success: true,
-            count: Number(aiJson.count) || 0,
-            confidence: aiJson.confidence || [],
-            detections: aiJson.detections || [],
-            annotated_image: aiJson.annotated_image || null,
-            message: aiJson.message || "People detected successfully",
-            aiUrl: targetUrl,
-          });
-        } else {
-          lastError = new Error(aiJson?.message || `AI error HTTP ${aiRes.status}`);
+          if (!aiRes) continue;
+
+          let aiJson;
+          try {
+            aiJson = JSON.parse(aiText);
+          } catch {
+            aiJson = { message: sanitizeAiMessage(aiRes.status, aiText) };
+          }
+
+          if (aiRes.ok && aiJson && aiJson.success !== false && aiJson.count !== undefined) {
+            return res.json({
+              success: true,
+              count: Number(aiJson.count) || 0,
+              confidence: aiJson.confidence || [],
+              detections: aiJson.detections || [],
+              annotated_image: aiJson.annotated_image || null,
+              message: aiJson.message || "People detected successfully",
+              aiUrl: targetUrl,
+            });
+          } else {
+            lastStatus = aiRes.status >= 400 ? aiRes.status : 502;
+            lastError = new Error(sanitizeAiMessage(aiRes.status, aiJson?.message || aiText));
+            break;
+          }
+        } catch (err) {
+          lastError = err;
+          lastStatus = 502;
+          console.warn(`AI attempt to ${baseUrl} failed:`, err.message);
         }
-      } catch (err) {
-        lastError = err;
-        console.warn(`AI attempt to ${baseUrl} failed:`, err.message);
       }
     }
 
-    throw lastError || new Error("Failed to contact AI service");
+    const outStatus = lastStatus >= 400 && lastStatus < 600 ? lastStatus : 503;
+    return res.status(outStatus).json({
+      success: false,
+      message: "AI person detection service error: " + (lastError?.message || "Service unavailable"),
+    });
   } catch (error) {
     console.error("AI bridge error:", error);
     res.status(500).json({
